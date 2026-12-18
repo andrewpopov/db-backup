@@ -8,7 +8,7 @@
  * of `files`, a broken `main`/`types`/`bin`, or a dependency that only resolves
  * inside the source tree.
  *
- * This script is the reference implementation referenced by STANDARDS.md and is
+ * This script is the reference implementation referenced by agent_brain/knowledge/shared-package-standards.md and is
  * meant to be copied (with the require-smoke adjusted) into every shared package
  * repo. Run locally with `npm run verify:pack`; CI runs the same command.
  */
