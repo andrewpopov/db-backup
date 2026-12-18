@@ -2,7 +2,7 @@
 #
 # This is the plain-JS variant (no build step). TS packages that compile to a
 # committed dist/ add a `build` + dist-dirty-diff check before verify:pack —
-# see STANDARDS.md. Copy this file into each shared package repo and adjust the
+# see agent_brain/knowledge/shared-package-standards.md. Copy this file into each shared package repo and adjust the
 # require-smoke only if a consumer needs it.
 name: CI
 
