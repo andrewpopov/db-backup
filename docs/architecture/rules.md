@@ -80,7 +80,7 @@ A guard is a test file and the exact title of the test that fails when the rule 
 17. **`prune --dry-run` deletes nothing.**
     Guard: `src/__tests__/destinations-replication.test.ts` "--dry-run (prune) prints the plan with a reason per survivor and deletes NOTHING"
 
-18. **Every runtime export and type is listed in the README `## API` section**, with its deletes and overwrites. The `.d.ts` must match the code.
+18. **Every runtime export and type is listed in the README `## API` section**, with its deletes and overwrites. The `.d.ts` must match the code's signatures. No guard; currently violated (prune signatures), BRAIN-5110.
     No guard
 
 ## How we got here

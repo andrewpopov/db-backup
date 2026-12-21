@@ -29,6 +29,7 @@ The numbered rules and the test that guards each are in [`docs/architecture/rule
 
 ## Conventions
 
+- Keep the public API surface deliberate: every export is a compatibility commitment. Follow the release flow in `RELEASING.md` (patch-note fragments, version gates) for any user-visible change.
 - A change to any command that deletes or overwrites updates the README table `## What each command deletes or overwrites` in the same change.
 - A new export goes in `module.exports`, `src/index.d.ts` and the README `## API` section together.
 - Destructive paths fail closed: refuse and keep the data rather than guess (see the rules).
