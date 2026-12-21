@@ -1159,6 +1159,103 @@ read from, and `runtime.fetchImpl` is the injectable HTTP layer — tests pass a
 mock here so nothing ever touches the network; production leaves it unset and
 gets the real, async global `fetch`.
 
+## API
+
+One entry point: `require('@andrewpopov/db-backup')` (`main` = `src/index.js`, types = `src/index.d.ts`, CommonJS, no `exports` map, so deep imports of `src/*.js` are not API). The `db-backup` bin (`src/cli.js`) only calls `runCli`. Signatures below are copied from `src/index.js` and `src/index.d.ts`; every function is synchronous unless it says `Promise`. What each one deletes or overwrites on disk is stated per entry; the per-command view is in "What each command deletes or overwrites".
+
+Where `src/index.d.ts` and the code disagree, the code is described and the gap is named: `pruneRemoteBackups` takes six parameters (`remote, protectFileName, runtime, namePrefix = null, policy = null, now = new Date()`) and `pruneS3Backups` eight (`s3, protectFileName, runtime, namePrefix = null, parseBackupFileNameFn, planRetentionFn = null, policy = null, now = new Date()`); the `.d.ts` declares three and five.
+
+### Types
+
+Exported from `src/index.d.ts` (no runtime value): `RetentionAnchor`, `AgeTierRetentionPolicy`, `KeepLastRetentionPolicy`, `KeepDaysRetentionPolicy`, `GfsRetentionPolicy`, `RetentionPolicy`, `LocalDestination`, `RcloneDestination`, `S3Destination`, `DrimeDestination`, `BackupDestination`, `DrimeOutcome`, `BackupEncryption`, `BackupRemote`, `BackupS3Remote`, `BackupUploadResult`, `BackupFreshness`, `BackupEntryState`, `BackupEntry`, `BackupOptions`, `S3FetchResponse`, `S3FetchImpl`, `BackupRuntime`, `ResolvedBackupRuntime`, `BackupPlan`, `PruneFailureReason`, `BackupDestinationResult`, `BackupJobResult`, `BackupListResult`, `PruneJobResult`, `WriterHook`, `RestoreOptions`, `RestoreResult`, `ScheduleJob`, `BackupSchedule`, `CrontabBlock`, `CrontabReplacements`, `InstallScheduleOptions`, `InstallScheduleDeps`, `InstallScheduleResult`, `FetchFromDrimeOptions`, `FetchFromDrimeResult`, `OperationalStatus`, `DbBackupAlertState`, `BackupManifestEntry`, `BackupManifest`.
+
+### Backup, prune, list, restore, CLI
+
+- **`runBackupJobAsync(options?: BackupOptions): Promise<BackupJobResult>`**. The in-process entry point; supports local, rclone, S3 and Drime destinations. Needs an off-host destination or `skipRemote: true` (throws the `Refusing to create a local-only backup: ...` text otherwise). Order: preflight Drime, create the output dir, write an `.inprogress` marker, take `.db-backup.lock`, create the backup (verify, size floor, encrypt), upload to every non-primary destination, prune remotes only after every copy verified, prune each local destination, append the manifest, write the success stamp, clear the marker. On any throw it replaces the marker with a `.failed` marker, sets `error.markerPath`, and rethrows. Deletes and overwrites: see the command table.
+- **`runBackupJob(options?: BackupOptions): BackupJobResult`**. Synchronous twin for rclone and local-only. Throws the `runBackupJob (the synchronous API) cannot use an S3 destination: ...` message if any destination is `s3`.
+- **`listBackupsWithPlan(options?: BackupOptions): BackupListResult`**. Read-only. Lists backups with `keep`, `retentionReason`, `retentionLabel`, plus markers; a `.failed` marker older than the oldest kept backup is folded into `plan.remove` as `stale_marker` (never the newest failed marker, and none when no backup is kept). Does not require a database URL.
+- **`pruneBackupsJob(options?: BackupOptions): PruneJobResult`**. Under the lock, plans retention for the local output dir and `unlink`s every backup in `plan.remove` plus stale `.failed` markers. Output dir missing: returns `removed: []` and touches nothing. Local only; it never touches remotes.
+- **`restoreBackup(options?: RestoreOptions): RestoreResult`**. Resolves the backup (`backupFile` or `useLatest`), checks the engine matches `DATABASE_URL`, verifies the manifest `sha256` if recorded (`Backup checksum mismatch for <file>`), creates a pre-restore backup unless `createPreRestoreBackup === false`, then restores (SQLite: `restoreSqliteBackup`; Postgres: `pg_restore`). Takes `.db-backup.lock` when the output dir exists. Throws `Unsupported DATABASE_URL for restore. Expected file:, postgres://, or postgresql://` and `Backup engine mismatch. Selected backup is "<a>" but DATABASE_URL uses "<b>".`
+- **`runCli(argv?: string[]): Promise<void>`**. The CLI body; commands and exit behavior are in the command table. `--help` prints usage.
+- **`fetchFromDrime(options: FetchFromDrimeOptions): Promise<FetchFromDrimeResult>`**. Downloads one backup from a Drime set into `outputDir` (created with mode `0o700`). Throws `Refusing to overwrite an existing file in --output` if the file exists, and removes a partial download on any failure. `FetchFromDrimeOptions`: `set`, `latest?`, `file?`, `outputDir`, `envFile?`, `baseRemote?`, `cryptRemote?`, `namePrefix?`, `runtime?`. Result `{ file, size, set, path }`.
+- **`DEFAULT_RETENTION_POLICY`**: `{ maxBackups: 6, dailySlots: 3, anchors: [...] }` (age-tier; anchors `last_week`, `last_month`, ...).
+- **`DEFAULT_COMMAND_TIMEOUT_MS`**: `10 * 60 * 1000`.
+
+### Retention and destinations
+
+- **`planRetention(backups: BackupEntry[], policy = DEFAULT_RETENTION_POLICY, now = new Date()): BackupPlan`**. Pure; returns `{ keep, remove }`. Modes `keep-last`, `keep-days`, `gfs`, else age-tier. Never removes the newest backup. Throws `Retention policy (mode "<mode>") would prune every one of <n> backup(s); refusing. Adjust the policy so at least one backup survives.`
+- **`resolveRetentionPolicy(options?)`**. Turns `maxBackups`/`dailySlots`, `keepLast`, `keepDays`, `retainDaily`/`retainWeekly`/`retainMonthly`/`retainYearly` or `retentionPolicyFile` into one `RetentionPolicy`; `env` defaults to `process.env`. Mixing models throws.
+- **`buildGfsAnchors(policy: { weekly?, monthly?, yearly? }): RetentionAnchor[]`**. Builds the anchor list for a GFS policy.
+- **`resolveDestinations({ cwd, outputDir?, destinations?, remote?, s3?, skipRemote?, requireOffsite = false }): { destinations, localOnly }`**. Either `destinations` (new model) or the legacy `remote`/`s3`/`skipRemote`. Throws `destinations cannot be combined with the legacy remote/s3/skipRemote options; configure only one model.`, `Refusing to run with zero destinations: ...`, `remote (rclone) and s3 are mutually exclusive; ...`, and the off-site-required message when `requireOffsite` and nothing off-host is set.
+- **`normalizeDestination(destination: unknown, cwd: string): BackupDestination`**. Validates one entry. Throws `A "local" destination requires "path"`, `A "rclone" destination requires "target" (or "remote")`, `An "s3" destination requires "bucket"`, or an unknown-type error.
+- **`parseBackupFileName(fileName, namePrefix = null)`**: `{ prefix, engine, timestampKey, sequence, compressed, encrypted } | null`. Pure.
+
+### Scheduling
+
+- **`buildDailyCronEntry({ hour = 3, minute = 0, command = "cd /path/to/app && npm run db:backup:prod", logPath = "/var/log/db-backup.log" } = {}): string`**. Pure; returns `<minute> <hour> * * * /usr/bin/env bash -lc '<command> >> "<logPath>" 2>&1'`.
+- **`validateSchedule(raw: unknown): BackupSchedule`**. Throws on a non-object, an empty `jobs`, or a bad field.
+- **`renderScheduleBlock(schedule: BackupSchedule): CrontabBlock`**. Pure.
+- **`replaceCrontabBlock(currentText, block: CrontabBlock, replacements?: CrontabReplacements): string`**. Pure; returns the new crontab text. Throws `... refusing to alter crontab` on duplicate, unpaired, nested or overlapping markers, and on a `--replace-line` that matches 0 lines (block not yet installed) or more than 1.
+- **`installSchedule(options?: InstallScheduleOptions, deps?: InstallScheduleDeps): InstallScheduleResult`**. Reads `db-backup.schedule.json` (or `configPath`), reads the current user crontab (`crontab -l`), and writes the new one with `crontab -` unless `dryRun` or nothing changed. Throws if run as root, if `cwd`/log directories do not exist (unless `dryRun`), if the crontab changed during planning (`nothing written`), or if the re-read does not match. With `strict`, a `TZ=`/`CRON_TZ=` line throws.
+
+### SQLite engine
+
+- **`createSqliteSnapshot({ sourcePath, destPath, runtime?, allowUnsafeCopy = false }): string`**. `sqlite3 .backup` to `destPath` (retries a locked database up to 5 attempts, sleeping `attempt * 1000` ms), then integrity-checks it and deletes `destPath` if that fails. Without `sqlite3` it throws `Refusing to back up <path>: the 'sqlite3' binary is unavailable, ...` unless `allowUnsafeCopy`, which byte-copies. Throws `SQLite database file not found: <path>`. Overwrites `destPath`.
+- **`verifySqliteBackupIntegrity(backupPath, runtime?, { deleteOnFailure = false } = {}): void`**. Runs `PRAGMA integrity_check;`; throws `SQLite backup integrity check failed: <first line>`. With `deleteOnFailure` it first `rm`s `backupPath`.
+- **`restoreSqliteBackup(options): { target, rescuePath }`**. See "SQLite restore" below.
+- **`removeSqliteSidecars(databasePath: string): void`**. Removes `<db>-wal`, `<db>-shm`, `<db>-journal` if present.
+- **`detectSqliteQuiescence(destinationPath, runtime?): { quiescent, reason }`**. Runs `sqlite3 -cmd ".timeout 3000" <db> "BEGIN EXCLUSIVE; COMMIT;"`. Read-only in effect.
+- **`normalizeRuntime(runtime?: BackupRuntime): ResolvedBackupRuntime`**. Fills `execFileSync`, `execFile`, `commandExists`, `sleep`, `now`, `randomId`, `commandTimeoutMs` (default `DEFAULT_COMMAND_TIMEOUT_MS`), `env` (default `process.env`), `fetchImpl` (default `null`, so global `fetch`) and `s3TimeoutMs` (default `null`). Each command gets the timeout and `SIGKILL`.
+
+### Encryption, stamps, freshness, alerts
+
+- **`encryptBackupEntry(entry, encryption: BackupEncryption, runtime): BackupEntry`**. `gpg --symmetric` to `<fullPath>.gpg`, then **deletes the plaintext** `entry.fullPath`. Throws `encryption.passphraseFile is required to encrypt a backup`, `Encryption passphrase file not found: <path>`, and `Refusing to write an unencrypted backup: ...` if `gpg` is missing.
+- **`decryptBackupToPath(sourcePath, destPath, encryption, runtime): void`**. `gpg --decrypt` to `destPath` (overwrites it). Throws `Backup <name> is encrypted; encryption.passphraseFile is required to restore it` or `... the 'gpg' binary is unavailable`.
+- **`DEFAULT_CIPHER_ALGO`**: `'AES256'`.
+- **`writeSuccessStamp(stampFile, now = new Date()): string`**. Creates parent dirs, writes `.last-success.tmp-<pid>` beside it, renames over `stampFile` (overwrite).
+- **`readSuccessStamp(stampFile): Date | null`**. `null` if missing or unparseable.
+- **`checkBackupFreshness({ stampFile, maxAgeHours = 36, now = new Date() }): BackupFreshness`**. Throws `stampFile is required to check backup freshness`. A missing stamp or a stamp in the future is not fresh (`clockSkew: true`).
+- **`checkRemoteFreshness({ remote, runtime?, maxAgeHours = 36, now = new Date(), namePrefix = null }): BackupFreshness`**. Throws `remote.target is required to check remote backup freshness`.
+- **`getOperationalStatus({ stampFile, outputDir?, maxAgeHours = 36, now = new Date(), namePrefix = null }): OperationalStatus`**. `tone` is `critical` (a failed marker newer than the newest backup, or a stale/missing stamp), `warning` (future stamp) or `healthy`.
+- **`listBackupMarkers(outputDir, now = new Date(), namePrefix = null): BackupEntry[]`**. Reads `.inprogress` (`state: 'running'`) and `.failed` markers, newest first. Read-only.
+- **`notifyAlert(message, { notifyDiscord?, notifyWebhook?, notifyDiscordEnv?, notifyWebhookEnv?, notifyCommand?, runtime? }): { attempted, delivered }`**. Never throws. POSTs with `curl` using a `0600` temp config file in `os.tmpdir()` (removed afterwards), or runs `/bin/sh -c <notifyCommand>` with `DB_BACKUP_ALERT` set.
+- **`redactWebhookUrl(text: unknown, url?: string | null): string`**. Strips the URL from error text.
+- **`readAlertState(stateFile, { warn = console.warn } = {}): DbBackupAlertState | undefined`**. `undefined` for no file, unreadable, or invalid JSON.
+- **`writeAlertState(stateFile, state, { warn } = {}): boolean`**. Writes `<stateFile>.tmp` (`0600`) and renames over `stateFile`; returns `false` on failure and removes the temp file.
+
+### Remote upload and prune
+
+- **`uploadBackupToRemote(entry, remote: BackupRemote, runtime): BackupUploadResult`**. `rclone copyto` then a size check (unless `remote.verify === false`). Throws `remote.target is required to upload a backup`, `Refusing to report success: remote upload was requested but the 'rclone' binary is unavailable`, `Could not determine remote object size for <target>; refusing to prune or stamp`, `Remote size mismatch for <target>: local=<n> remote=<n>; refusing to prune or stamp`.
+- **`pruneRemoteBackups(remote, protectFileName, runtime, namePrefix = null, policy = null, now = new Date()): string[]`**. Deletes remote objects (`rclone deletefile`) by the policy, or keeps `remote.keep` (default 30) newest when `policy` is null; never `protectFileName`. Refuses (deletes nothing, warns) when the listing fails, has duplicate or file/directory-ambiguous names, or planning fails. Returns the deleted names.
+- **`DEFAULT_S3_KEEP`**: `30`. **`DEFAULT_S3_TIMEOUT_MS`**: `5 * 60 * 1000`. **`S3_SINGLE_PART_LIMIT_BYTES`**: `5 * 1024 * 1024 * 1024` (no multipart upload; larger backups throw).
+- **`resolveS3Credentials(env = process.env): { accessKeyId, secretAccessKey }`**. Reads `AWS_ACCESS_KEY_ID`/`S3_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`/`S3_SECRET_ACCESS_KEY`; throws `S3 remote requires credentials in the environment: ...` if either is missing.
+- **`signS3Request({ method, host, canonicalPath, query?, payloadHash, region, service = 's3', accessKeyId, secretAccessKey, date? })`**: `{ amzDate, authorization, signedHeaders, canonicalRequest, stringToSign }`. Pure SigV4.
+- **`uploadBackupToS3(entry, s3: BackupS3Remote, runtime): Promise<BackupUploadResult>`**. Single `PUT` of the file (overwrites an object with the same key), then `verifyS3Object`. Throws `s3.bucket is required to upload a backup`, the 5 GiB limit error, `S3 upload failed for <file>: PUT returned <status>: ...`.
+- **`verifyS3Object(entry, s3, runtime, expectedMd5Hex?): Promise<BackupUploadResult>`**. `HEAD` the object and compare size (and MD5 when given); throws on a non-2xx status or a mismatch.
+- **`pruneS3Backups(s3, protectFileName, runtime, namePrefix = null, parseBackupFileNameFn, planRetentionFn = null, policy = null, now = new Date()): Promise<string[]>`**. `DELETE`s S3 objects by the policy, or the newest `s3.keep` (default 30); never `protectFileName`. A listing failure warns and returns `[]`; a failed `DELETE` is warned and skipped. Returns the deleted names.
+
+### Local storage helpers
+
+- **`MANIFEST_FILENAME`**: `'backup-manifest.json'`.
+- **`readBackupManifest(directory): BackupManifest`**. Missing or invalid file gives `{ version: 1, entries: [] }`.
+- **`appendBackupManifestEntry(directory, entry: BackupManifestEntry): BackupManifest`**. Read, push, then **rewrites the whole manifest file** and `chmod 0600`. No dedupe.
+- **`expandHome(dir, home = process.env.HOME): string`**. `~/` is expanded, otherwise `path.resolve`. Throws `TypeError('expandHome expects a string path')`.
+- **`isContainedWithin(parent, candidate): boolean`**. Pure path check.
+- **`resolveBackupDirectories({ env = process.env, envVar = 'BACKUP_DIRS', candidates = [], home } = {}): string[]`**. CSV env var first, then candidates, de-duplicated.
+- **`getBackupFallbackDirectory({ cwd = process.cwd() } = {}): string`**. `<cwd>/backups`.
+- **`resolveContainedBackupPath(candidate, { directories = [], home } = {}): string | null`**. The resolved path if inside an allowed directory, else `null`. Gate on this before passing a user-supplied path to `restoreBackup`, because a restore overwrites the live database.
+
+### SQLite restore
+
+`restoreSqliteBackup({ databaseUrl, backupEntry, cwd?, runtime?, encryption?, outputDir?, stopWriters?, startWriters?, allowOnlineRestore?, skipVerify? })` returns `{ target, rescuePath }`. In order, from `src/index.js`:
+
+1. Creates the destination's parent dir; decrypts/decompresses the backup into `.restore-<id>.db` beside the live DB (a temp file, removed on error).
+2. Runs `PRAGMA integrity_check` on that temp file. Without `sqlite3` it throws `Refusing to restore: the 'sqlite3' binary is unavailable ...` unless `skipVerify`.
+3. If a live DB exists: runs `stopWriters` (a function, or `sh -lc <cmd>`); proves quiescence with `BEGIN EXCLUSIVE; COMMIT;`; if it cannot, throws `Refusing to restore over <path>: could not prove no writer is active (...)` unless `allowOnlineRestore`.
+4. Copies the live DB and any `-wal`/`-shm`/`-journal` to `<outputDir or the DB dir>/.rescue/<dbname>-<ISO time, ":" and "." replaced by "-">.db` (`0600`). Always taken; never deleted by this package.
+5. **Deletes** the live DB file and its `-wal`/`-shm`/`-journal`, then renames the temp file onto the destination path. If the swap fails the rescue copy is put back.
+6. `finally`: runs `startWriters` if writers were stopped (a failure there is logged, not thrown).
+
 ## Restore behavior
 
 - `restore` requires `--file <name|path>` or `--latest`.
@@ -1227,6 +1324,28 @@ console.log(result.rescuePath); // e.g. ./backups/database/.rescue/app-2026-07-1
 `allowOnlineRestore` and `skipVerify` are documented escape hatches, not
 defaults — using either means restore can no longer prove it won't destroy
 data. `backup` is unaffected by any of this; only `restore` changed.
+
+## What each command deletes or overwrites
+
+Read from `src/index.js` (`runParsedCli`, `runBackupJobAsync`, `finalizeBackupResult`, `restoreBackup`, `restoreSqliteBackup`, `pruneBackupsJob`), `src/schedule.js`, `src/crontab.js`, `src/drime.js` and `src/storage.js`. "Output dir" is the primary local destination. Nothing here is a guarantee beyond the code: re-read the function before relying on an edge.
+
+| Command | Deletes | Overwrites / writes | Never touches |
+|---|---|---|---|
+| `backup` (default) | Local: every backup in the retention plan's `remove` list at each local destination, except the file just created. Remote (rclone, Drime, S3): objects outside the policy, only after every destination holds a verified copy; never the new object; skipped when `prune: false` or `verify: false`. The plaintext file after `gpg` encryption. A backup under `minBytes` (discarded) or one that fails its integrity check. The staged file when no local destination is configured. The `.inprogress` marker on success (replaced by `.failed` on error). With `--allow-missing` and a missing SQLite file, the `.failed` marker. | New timestamped backup file (an existing name gets the next `-N` sequence, so no backup is overwritten). `.db-backup.lock` (created, then removed; a stale or unreadable lock is stolen). `backup-manifest.json` (rewritten with one more entry, `0600`). The success stamp (temp file, then rename over the old stamp). Same-named upload at a remote or S3 key. | The live database (read through `sqlite3 .backup` / `pg_dump`). Backups from other name prefixes. |
+| `list` | Nothing. | Nothing. | Everything. |
+| `prune` | Local only, under the lock: backups in the plan's `remove` list plus stale `.failed` markers (older than the oldest kept backup; never the newest failed marker; none when no backup is kept). Output dir missing: no-op. | `.db-backup.lock` (created and removed). | Remotes and S3. `--dry-run` runs `listBackupsWithPlan` and deletes nothing, writes nothing. |
+| `restore` (SQLite) | The live database file and its `-wal`, `-shm`, `-journal` sidecars, after the rescue snapshot is written. The `.restore-<id>.db` temp file on failure. The decrypted scratch dir. | The live database path (the verified temp file is renamed onto it). A pre-restore backup in the output dir (default on, `--no-pre-backup` skips it). A rescue snapshot at `<outputDir>/.rescue/<dbname>-<ISO>.db` (the DB's own dir when the output dir is missing), always, with the sidecars. `.db-backup.lock` when the output dir exists. | The backup file being restored. The rescue snapshot and the pre-restore backup are never pruned by `restore`. Refuses before any delete when the checksum, integrity check or quiescence proof fails; `--force-online` and `--skip-verify` turn off the quiescence and integrity refusals. When the database file is missing, no rescue snapshot is taken and leftover `-wal`/`-shm`/`-journal` files are deleted with no rescue copy. |
+| `restore` (Postgres) | The decrypted scratch dir (next to the backup file). Inside the target database, `pg_restore --clean --if-exists --no-owner --no-privileges --single-transaction` drops and recreates the objects in the dump; one transaction, so a failure rolls back. | A pre-restore `pg_dump` in the output dir (default on). The target database's objects. | No rescue snapshot is taken for Postgres; the pre-restore dump is the only safety copy. It is an ordinary backup (same name prefix, no manifest entry), so a later `backup` or `prune` can delete it under retention. |
+| `fetch --from drime:<set>` | A partially downloaded file, on failure. | Creates the `--output` dir (`0700`) and one file in it. | An existing file there: it refuses with `Refusing to overwrite an existing file in --output`. |
+| `drime-audit` | A private temp rclone config dir. | Nothing local or remote. | Remote objects (it lists and reads headers). Exit 0 clean, 1 findings, 2 cannot audit. |
+| `freshness` | Nothing. | The alert state file (`--state-file`, or `<stamp-file>.alerts.json`), via `<file>.tmp` and rename, `0600`. A temp curl config dir (removed) when it notifies. | The stamp file and the backups. |
+| `install-schedule` | Lines inside the replaced block, and the lines or blocks named by `--replace-line` / `--replace-block`, in the invoking user's crontab. | The user crontab (`crontab -`), only when the result differs and not `--dry-run`. It re-reads and fails if the result does not match. | Other crontab lines (kept byte-exact). Runs as root: refused. |
+| `cron` | Nothing. | Nothing; prints one crontab line. | The crontab. |
+| `--help` | Nothing. | Nothing. | Everything. |
+
+Failure alerts: when `backup` throws, `runCli` sends the failure alert best-effort (never changes the exit code) and rethrows; a prune that could not delete (remote listing failed, ambiguous names, delete failed) leaves the objects in place and records `pruneFailed` on the destination result.
+
+Library calls map onto the same rows: `runBackupJobAsync` / `runBackupJob` = `backup`; `pruneBackupsJob` = `prune`; `restoreBackup` = `restore`; `installSchedule` = `install-schedule`; `fetchFromDrime` = `fetch`.
 
 ## Verify locally
 
